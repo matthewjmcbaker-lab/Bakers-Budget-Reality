@@ -1,6 +1,8 @@
 
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
+import type { Session } from '@supabase/supabase-js'
 import './App.css'
+import { supabase } from './lib/supabaseClient'
 
 const money = (amount: number) =>
   new Intl.NumberFormat('en-AU', {
@@ -305,6 +307,353 @@ function App() {
     }
   })
 
+    // SUPABASE AUTHENTICATION
+  const [session, setSession] = useState<Session | null>(null)
+  const [authLoading, setAuthLoading] = useState(true)
+  const [authSubmitting, setAuthSubmitting] = useState(false)
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login')
+  const [authEmail, setAuthEmail] = useState('')
+  const [authPassword, setAuthPassword] = useState('')
+  const [authMessage, setAuthMessage] = useState('')
+  const [authError, setAuthError] = useState('')
+
+    // HOUSEHOLD CLOUD CONNECTION
+  const [householdId, setHouseholdId] = useState<string | null>(null)
+  const [householdRole, setHouseholdRole] = useState<string | null>(null)
+  const [householdLoading, setHouseholdLoading] = useState(true)
+  const [householdSubmitting, setHouseholdSubmitting] = useState(false)
+  const [householdError, setHouseholdError] = useState('')
+  const [householdReady, setHouseholdReady] = useState(false)
+  const [cloudSyncReady, setCloudSyncReady] = useState(false)
+  const HOUSEHOLD_NAME = 'Matt & Jazy'
+    // HOUSEHOLD INVITATION
+  const [inviteEmail, setInviteEmail] = useState('')
+  const [inviteLoading, setInviteLoading] = useState(false)
+  const [inviteLink, setInviteLink] = useState('')
+
+  // Check for an existing login and listen for authentication changes
+  useEffect(() => {
+    let isMounted = true
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, newSession) => {
+      setSession(newSession)
+      setAuthLoading(false)
+    })
+
+    supabase.auth.getSession().then(({ data, error }) => {
+      if (!isMounted) return
+
+      if (error) {
+        setAuthError(error.message)
+      }
+
+      setSession(data.session)
+      setAuthLoading(false)
+    })
+
+    return () => {
+      isMounted = false
+      subscription.unsubscribe()
+    }
+  }, [])
+
+  // CHECK WHETHER THE SIGNED-IN USER BELONGS TO A HOUSEHOLD
+  useEffect(() => {
+    let isMounted = true
+
+    const checkHousehold = async () => {
+      if (!session) {
+        setHouseholdId(null)
+        setHouseholdReady(false)
+        setHouseholdLoading(false)
+        setCloudSyncReady(false)
+        return
+      }
+
+      setHouseholdLoading(true)
+      setCloudSyncReady(false)
+      setHouseholdError('')
+
+      try {
+        const {
+          data: membership,
+          error: membershipError,
+        } = await supabase
+          .from('household_members')
+          .select('household_id, role')
+          .eq('user_id', session.user.id)
+          .maybeSingle()
+
+        if (membershipError) {
+          throw membershipError
+        }
+
+               let householdIdToLoad = membership?.household_id
+
+        // ACCEPT AN INVITATION IF ONE IS PRESENT
+        if (!householdIdToLoad) {
+          const inviteToken = new URLSearchParams(
+            window.location.search
+          ).get('invite')
+
+          if (inviteToken) {
+            const { data: joinedHouseholdId, error: inviteError } =
+              await supabase.rpc('accept_household_invitation', {
+                p_token: inviteToken,
+              })
+
+            if (inviteError) {
+              throw inviteError
+            }
+
+            if (!joinedHouseholdId) {
+              throw new Error('Unable to join the household.')
+            }
+
+            householdIdToLoad = joinedHouseholdId
+
+            window.history.replaceState(
+              {},
+              '',
+              window.location.pathname
+            )
+          }
+        }
+
+        if (!householdIdToLoad) {
+          if (isMounted) {
+            setHouseholdId(null)
+            setHouseholdReady(false)
+          }
+          return
+        }
+
+        const { data: householdData, error: dataError } =
+          await supabase
+            .from('household_app_data')
+            .select('data')
+            .eq('household_id', householdIdToLoad)
+            .maybeSingle()
+
+        if (dataError) {
+          throw dataError
+        }
+
+        if (!householdData) {
+          throw new Error('Household data could not be found.')
+        }
+
+        const cloudData = householdData.data as {
+          balances: typeof balances
+          transactions: typeof transactions
+          goals: typeof goals
+          debts: typeof debts
+          futurePlan: typeof futurePlan
+          investments: typeof investments
+        }
+
+        if (
+          !cloudData ||
+          !cloudData.balances ||
+          !cloudData.transactions ||
+          !cloudData.goals ||
+          !cloudData.debts ||
+          !cloudData.futurePlan ||
+          !cloudData.investments
+        ) {
+          throw new Error('The household data is incomplete.')
+        }
+
+        if (isMounted) {
+          setBalances(cloudData.balances)
+          setTransactions(cloudData.transactions)
+          setGoals(cloudData.goals)
+          setDebts(cloudData.debts)
+          setFuturePlan(cloudData.futurePlan)
+          setInvestments(cloudData.investments)
+
+          setHouseholdId(householdIdToLoad)
+          setHouseholdRole(
+  membership?.role ?? 'member'
+)
+          setHouseholdReady(true)
+          setCloudSyncReady(true)
+        
+        }
+      } catch (error) {
+        if (isMounted) {
+          setHouseholdError(
+            error instanceof Error
+              ? error.message
+              : 'Unable to check your household.'
+          )
+        }
+      } finally {
+        if (isMounted) {
+          setHouseholdLoading(false)
+        }
+      }
+    }
+
+    checkHousehold()
+
+    return () => {
+      isMounted = false
+    }
+  }, [session])
+  
+  // Handle registration and login
+  const handleAuthSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+
+    setAuthError('')
+    setAuthMessage('')
+
+    if (authMode === 'signup' && authPassword.length < 8) {
+      setAuthError('Please use a password with at least 8 characters.')
+      return
+    }
+
+    setAuthSubmitting(true)
+
+    try {
+      const email = authEmail.trim().toLowerCase()
+
+      if (authMode === 'signup') {
+        const { data, error } = await supabase.auth.signUp({
+          email,
+          password: authPassword,
+          options: {
+  emailRedirectTo: `${window.location.origin}${window.location.pathname}${window.location.search}`,
+},
+        })
+
+        if (error) throw error
+
+        if (data.session) {
+          setAuthMessage('Your account has been created and you are signed in.')
+        } else {
+          setAuthMessage(
+            'Account created! Please check your email, confirm your address, then return here to sign in.'
+          )
+        }
+      } else {
+        const { error } = await supabase.auth.signInWithPassword({
+          email,
+          password: authPassword,
+        })
+
+        if (error) throw error
+      }
+    } catch (error) {
+      setAuthError(
+        error instanceof Error
+          ? error.message
+          : 'Something went wrong. Please try again.'
+      )
+    } finally {
+      setAuthSubmitting(false)
+    }
+  }
+
+  // Sign out of the household app
+  const handleSignOut = async () => {
+    setAuthError('')
+
+    const { error } = await supabase.auth.signOut()
+
+    if (error) {
+      setAuthError(error.message)
+    } else {
+      setActive('Dashboard')
+    }
+  }
+  // CREATE A HOUSEHOLD INVITATION
+  const handleCreateInvitation = async () => {
+    if (!householdId || !inviteEmail.trim()) {
+      setHouseholdError('Please enter an email address.')
+      return
+    }
+
+    setInviteLoading(true)
+    setHouseholdError('')
+    setInviteLink('')
+
+    try {
+      const { data, error } = await supabase.rpc(
+        'create_household_invitation',
+        {
+          p_household_id: householdId,
+          p_email: inviteEmail.trim(),
+        }
+      )
+
+      if (error) {
+        throw error
+      }
+
+      if (!data) {
+        throw new Error('Supabase did not return an invitation token.')
+      }
+
+      const link = `${window.location.origin}/?invite=${data}`
+
+      setInviteLink(link)
+    } catch (error) {
+      setHouseholdError(
+        error instanceof Error
+          ? error.message
+          : 'Unable to create invitation.'
+      )
+    } finally {
+      setInviteLoading(false)
+    }
+  }
+  // CREATE HOUSEHOLD AND TRANSFER EXISTING FINANCIAL DATA
+  const handleCreateHousehold = async () => {
+    setHouseholdSubmitting(true)
+    setHouseholdError('')
+
+    try {
+      const { data, error } = await supabase.rpc(
+        'create_household_with_initial_data',
+        {
+          p_name: HOUSEHOLD_NAME,
+          p_data: {
+            balances,
+            transactions,
+            goals,
+            debts,
+            futurePlan,
+            investments,
+          },
+        }
+      )
+
+      if (error) {
+        throw error
+      }
+
+      if (!data) {
+        throw new Error('Supabase did not return a household ID.')
+      }
+
+      setHouseholdId(data)
+      setHouseholdReady(true)
+      setCloudSyncReady(true)
+    } catch (error) {
+      setHouseholdError(
+        error instanceof Error
+          ? error.message
+          : 'Unable to create your household.'
+      )
+    } finally {
+      setHouseholdSubmitting(false)
+    }
+  }
+
   const [transactions, setTransactions] = useState<Transaction[]>(() => {
     try {
       const savedTransactions = localStorage.getItem('bakers-budget-transactions')
@@ -439,6 +788,52 @@ function App() {
       JSON.stringify(investments)
     )
   }, [investments])
+
+  // AUTOMATICALLY SAVE HOUSEHOLD DATA TO SUPABASE
+  useEffect(() => {
+    if (!cloudSyncReady || !householdReady || !householdId) {
+      return
+    }
+
+    const syncHouseholdData = async () => {
+      const { error } = await supabase
+        .from('household_app_data')
+        .update({
+          data: {
+            balances,
+            transactions,
+            goals,
+            debts,
+            futurePlan,
+            investments,
+          },
+          updated_at: new Date().toISOString(),
+        })
+        .eq('household_id', householdId)
+
+      if (error) {
+        setHouseholdError(
+          `Cloud save failed: ${error.message}`
+        )
+      }
+    }
+
+    const timeoutId = window.setTimeout(() => {
+      void syncHouseholdData()
+    }, 500)
+
+    return () => window.clearTimeout(timeoutId)
+  }, [
+    cloudSyncReady,
+    householdReady,
+    householdId,
+    balances,
+    transactions,
+    goals,
+    debts,
+    futurePlan,
+    investments,
+  ])
 
   // Update a manually entered account balance
   const updateBalance = (name: string, value: string) => {
@@ -1076,6 +1471,280 @@ function App() {
     futurePlan.startingBalance -
     totalPlannedContributions
 
+  // SHOW LOADING SCREEN WHILE CHECKING LOGIN
+  if (authLoading) {
+    return (
+      <div className="auth-screen">
+        <div className="form-panel auth-card">
+          <h2>Baker's Budget Reality</h2>
+          <p>Checking your login...</p>
+        </div>
+      </div>
+    )
+  }
+
+  // SHOW LOGIN OR REGISTRATION SCREEN
+  if (!session) {
+    return (
+      <div className="auth-screen">
+        <section className="form-panel auth-card">
+          <div className="auth-brand">
+            <div className="brand-icon">B</div>
+            <div>
+              <h2>Baker's Budget</h2>
+              <span>REALITY</span>
+            </div>
+          </div>
+
+          <div className="form-panel-heading">
+            <span className="eyebrow">YOUR HOUSEHOLD FINANCES</span>
+            <h3>
+              {authMode === 'login'
+                ? 'Welcome back'
+                : 'Create your account'}
+            </h3>
+            <p>
+              {authMode === 'login'
+                ? 'Sign in to access your household finances.'
+                : 'Create your secure household login.'}
+            </p>
+          </div>
+
+          <form onSubmit={handleAuthSubmit}>
+            <div className="form-field">
+              <label htmlFor="auth-email">Email address</label>
+              <input
+                id="auth-email"
+                type="email"
+                value={authEmail}
+                onChange={(event) => setAuthEmail(event.target.value)}
+                placeholder="you@example.com"
+                autoComplete="email"
+                required
+              />
+            </div>
+
+            <div className="form-field">
+              <label htmlFor="auth-password">Password</label>
+              <input
+                id="auth-password"
+                type="password"
+                value={authPassword}
+                onChange={(event) => setAuthPassword(event.target.value)}
+                placeholder="Enter your password"
+                autoComplete={
+                  authMode === 'signup' ? 'new-password' : 'current-password'
+                }
+                minLength={authMode === 'signup' ? 8 : undefined}
+                required
+              />
+              {authMode === 'signup' && (
+                <small>Use at least 8 characters.</small>
+              )}
+            </div>
+
+            <div className="form-actions">
+              <button
+                className="primary-action"
+                type="submit"
+                disabled={authSubmitting}
+              >
+                {authSubmitting
+                  ? 'Please wait...'
+                  : authMode === 'login'
+                    ? 'Sign in'
+                    : 'Create account'}
+              </button>
+            </div>
+          </form>
+
+          {authMessage && (
+            <div className="auth-feedback auth-success" role="status">
+              {authMessage}
+            </div>
+          )}
+
+          {authError && (
+            <div className="auth-feedback auth-error" role="alert">
+              {authError}
+            </div>
+          )}
+
+          <div className="auth-switch">
+            {authMode === 'login'
+              ? "Don't have an account?"
+              : 'Already have an account?'}
+            <button
+              className="text-button"
+              type="button"
+              onClick={() => {
+                setAuthMode((current) =>
+                  current === 'login' ? 'signup' : 'login'
+                )
+                setAuthMessage('')
+                setAuthError('')
+              }}
+            >
+              {authMode === 'login' ? 'Create account' : 'Sign in'}
+            </button>
+          </div>
+
+          <p className="auth-note">
+            Your existing financial information remains saved in this
+            browser. Cloud synchronisation has not been activated yet.
+          </p>
+        </section>
+      </div>
+    )
+  }
+
+  // HOUSEHOLD SETUP SCREEN
+  if (!householdReady) {
+    return (
+      <div className="auth-screen">
+        <section className="form-panel auth-card">
+          <div className="auth-brand">
+            <div className="brand-icon">B</div>
+            <div>
+              <h2>Baker's Budget</h2>
+              <span>REALITY</span>
+            </div>
+          </div>
+
+          <div className="form-panel-heading">
+            <span className="eyebrow">HOUSEHOLD SETUP</span>
+            <h3>Set up your household</h3>
+            <p>
+              Create your shared household space and transfer
+              your existing financial information to Supabase.
+            </p>
+          </div>
+
+          <div className="form-field">
+            <label>Household name</label>
+            <input
+              type="text"
+              value={HOUSEHOLD_NAME}
+              readOnly
+            />
+          </div>
+
+          <div className="auth-note">
+            Your existing accounts, transactions, budgets,
+            goals, debts and investments will be transferred
+            into your new household.
+          </div>
+
+          {householdError && (
+            <div className="auth-feedback auth-error" role="alert">
+              {householdError}
+            </div>
+          )}
+
+          <div className="form-actions">
+            <button
+              className="primary-action"
+              type="button"
+              onClick={handleCreateHousehold}
+              disabled={householdSubmitting}
+            >
+              {householdSubmitting
+                ? 'Creating household...'
+                : 'Create household and transfer data'}
+            </button>
+          </div>
+
+          <p className="auth-note">
+            Automatic cloud synchronisation between household
+            members will be configured in the next stage.
+          </p>
+        </section>
+      </div>
+    )
+  }
+ 
+
+  // CHECKING HOUSEHOLD STATUS
+  if (session && householdLoading) {
+    return (
+      <div className="auth-screen">
+        <div className="form-panel auth-card">
+          <h2>Baker's Budget Reality</h2>
+          <p>Checking your household information...</p>
+        </div>
+      </div>
+    )
+  }
+
+  // HOUSEHOLD SETUP SCREEN
+  if (session && (!householdReady || !householdId)) {
+    return (
+      <div className="auth-screen">
+        <section className="form-panel auth-card">
+          <div className="auth-brand">
+            <div className="brand-icon">B</div>
+            <div>
+              <h2>Baker's Budget</h2>
+              <span>REALITY</span>
+            </div>
+          </div>
+
+          <div className="form-panel-heading">
+            <span className="eyebrow">HOUSEHOLD SETUP</span>
+            <h3>Set up your household</h3>
+            <p>
+              Create your shared household space. Your existing
+              financial information will be transferred to Supabase.
+            </p>
+          </div>
+
+          <div className="form-field">
+            <label>Household name</label>
+            <input
+              value={HOUSEHOLD_NAME}
+              readOnly
+            />
+          </div>
+
+          {householdError && (
+            <div className="auth-feedback auth-error" role="alert">
+              {householdError}
+            </div>
+          )}
+
+          {!householdError && (
+            <div className="form-actions">
+              <button
+                className="primary-action"
+                type="button"
+                onClick={handleCreateHousehold}
+                disabled={householdSubmitting}
+              >
+                {householdSubmitting
+                  ? 'Creating household...'
+                  : 'Create household and transfer my data'}
+              </button>
+            </div>
+          )}
+
+          {householdError && (
+            <p className="auth-note">
+              Please refresh the page and try again. Your local
+              financial information has not been deleted.
+            </p>
+          )}
+
+          <button
+            className="text-button"
+            type="button"
+            onClick={handleSignOut}
+          >
+            Sign out
+          </button>
+        </section>
+      </div>
+    )
+  }
 
   return (
     <div className="app-shell">
@@ -1136,6 +1805,56 @@ function App() {
           </div>
         </header>
 
+<button
+  className="text-button"
+  type="button"
+  onClick={handleSignOut}
+>
+  Sign out
+</button>
+
+        <section className="form-panel">
+          <h2>Household Members</h2>
+          <p>Invite Jazy to access your shared household finances.</p>
+
+          <div className="form-group">
+            <label htmlFor="inviteEmail">Email address</label>
+            <input
+              id="inviteEmail"
+              type="email"
+              value={inviteEmail}
+              onChange={(event) => setInviteEmail(event.target.value)}
+              placeholder="Enter email address"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={handleCreateInvitation}
+            disabled={inviteLoading || !inviteEmail.trim()}
+          >
+            {inviteLoading ? 'Creating invitation...' : 'Create invitation'}
+          </button>
+
+          {inviteLink && (
+            <div className="success-message">
+              <p>Invitation created successfully.</p>
+              <input
+                type="text"
+                value={inviteLink}
+                readOnly
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(inviteLink)
+                }}
+              >
+                Copy invitation link
+              </button>
+            </div>
+          )}
+        </section>
         
 {/* BACKUP & RESTORE PAGE */}
 {active === 'Backup & Restore' && (
