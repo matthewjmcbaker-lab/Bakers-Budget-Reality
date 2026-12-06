@@ -572,6 +572,10 @@ function App() {
   }
   // CREATE A HOUSEHOLD INVITATION
   const handleCreateInvitation = async () => {
+        if (householdRole !== 'owner') {
+      setHouseholdError('Only the household owner can invite members.')
+      return
+    }
     if (!householdId || !inviteEmail.trim()) {
       setHouseholdError('Please enter an email address.')
       return
@@ -1812,7 +1816,7 @@ function App() {
 >
   Sign out
 </button>
-
+        {householdRole === 'owner' && (
         <section className="form-panel">
           <h2>Household Members</h2>
           <p>Invite Jazy to access your shared household finances.</p>
@@ -1855,7 +1859,8 @@ function App() {
             </div>
           )}
         </section>
-        
+                )}
+
 {/* BACKUP & RESTORE PAGE */}
 {active === 'Backup & Restore' && (
   <section className="accounts-page">
